@@ -85,6 +85,10 @@ type trayBackend struct {
 	updateCheck  time.Time
 	checkUpdates bool
 
+	// pulling is set while keys are being fetched from the account for a
+	// computer signed in without them (see pullMissingKeys).
+	pulling bool
+
 	mj *mirrorJob // the mirror copy the panel is running or has just run
 	cf *cfSession // a Cloudflare sign-in in progress
 

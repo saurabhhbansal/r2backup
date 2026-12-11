@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -44,6 +45,12 @@ type Release struct {
 	// Checksums is the URL of the checksums file.
 	Checksums string
 	Notes     string
+	// GitHub maps a download URL on r2backup's site to the same file on
+	// GitHub, which is tried first. The site's listing is what a network
+	// that blocks GitHub can always reach, but its downloads are slow from
+	// some places (pages.dev from India: tens of KB/s, against GitHub's
+	// hundreds), so the site serves a file only when GitHub cannot.
+	GitHub map[string]string
 }
 
 // AssetName is the release asset for a platform.
@@ -92,8 +99,9 @@ const SiteURL = "https://r2backup.pages.dev"
 // siteAPI and githubAPI are the roots Latest asks. Variables only so a test
 // can point them at an httptest server; nothing in the product changes them.
 var (
-	siteAPI   = SiteURL
-	githubAPI = "https://api.github.com"
+	siteAPI        = SiteURL
+	githubAPI      = "https://api.github.com"
+	githubDownload = "https://github.com"
 )
 
 // Latest finds the newest release: on r2backup's site first, and on GitHub
@@ -101,6 +109,12 @@ var (
 func Latest(ctx context.Context, repo string) (*Release, error) {
 	rel, siteErr := latestFrom(ctx, siteAPI+"/api/release/latest.json", "", "no release listed on "+SiteURL)
 	if siteErr == nil && rel.Version != "" && len(rel.Assets) > 0 {
+		rel.GitHub = map[string]string{}
+		for _, u := range append(mapValues(rel.Assets), rel.Checksums) {
+			if u != "" {
+				rel.GitHub[u] = githubDownload + "/" + repo + "/releases/download/" + rel.Version + "/" + path.Base(u)
+			}
+		}
 		return rel, nil
 	}
 	// GitHub answers 404 both for a repository with no releases and for
@@ -117,6 +131,14 @@ func Latest(ctx context.Context, repo string) (*Release, error) {
 		return nil, err
 	}
 	return rel, nil
+}
+
+func mapValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
 }
 
 // latestFrom reads a release listing in GitHub's shape from url. notFound is

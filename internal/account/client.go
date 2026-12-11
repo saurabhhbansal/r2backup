@@ -162,29 +162,52 @@ func (c *Client) ListDevices(ctx context.Context, token string) ([]Device, error
 // (path, method, whether a token or body is involved) are all data, not
 // behavior.
 func (c *Client) do(ctx context.Context, method, path, token string, body, out any) (*http.Response, error) {
-	var reqBody io.Reader
+	var encoded []byte
 	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if encoded, err = json.Marshal(body); err != nil {
 			return nil, fmt.Errorf("account: encode request: %w", err)
 		}
-		reqBody = bytes.NewReader(encoded)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("account: build request: %w", err)
+	// GET, PUT and DELETE say the same thing however often they arrive, so
+	// a request the network dropped or stalled is sent again. Some networks
+	// reach Cloudflare's free hosting through a far-away data center and
+	// now and then hang a request until it times out; one such stall at
+	// sign-in used to leave a computer signed in without its keys. POSTs
+	// are not repeated: a sign-in code or a PIN try must count once.
+	attempts := 1
+	if method != http.MethodPost {
+		attempts = 3
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("account: request %s %s: %w", method, path, err)
+	var resp *http.Response
+	for i := 0; ; i++ {
+		var reqBody io.Reader
+		if body != nil {
+			reqBody = bytes.NewReader(encoded)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("account: build request: %w", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err = c.httpClient.Do(req)
+		if err == nil {
+			break
+		}
+		if i+1 >= attempts || ctx.Err() != nil {
+			return nil, fmt.Errorf("account: request %s %s: %w", method, path, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("account: request %s %s: %w", method, path, ctx.Err())
+		case <-time.After(time.Duration(i+1) * time.Second):
+		}
 	}
 	defer resp.Body.Close()
 

@@ -63,6 +63,7 @@ func (t *trayBackend) updateCall(ctx context.Context, method string, raw []byte)
 		// The panel was just opened: look for a newer release so the page
 		// can offer it while someone is there to answer.
 		t.checkUpdateIfOlder(time.Now(), trayUpdateOnOpen)
+		go t.pullMissingKeys()
 		return nil, true, nil
 
 	case "updateCheck":

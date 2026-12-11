@@ -54,6 +54,38 @@ func signedInHere(now time.Time) (string, bool) {
 	return email, true
 }
 
+// pullMissingKeys fetches the keys the account keeps for a computer that is
+// signed in but has none: the fetch right after signing in can fail -- a
+// network that stalls a request now and then is enough -- and then the
+// panel asked for a Drime token the account was keeping all along. Each time
+// the panel opens it tries again, until the keys are here.
+func (t *trayBackend) pullMissingKeys() {
+	if _, ok := signedInHere(time.Now()); !ok || t.d.app.creds.Exists() {
+		return
+	}
+	t.mu.Lock()
+	if t.pulling {
+		t.mu.Unlock()
+		return
+	}
+	t.pulling = true
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.pulling = false
+		t.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if res, err := t.syncKeys(ctx); err == nil && res.Pulled && res.Primary != "" {
+		t.say("Your keys came back from your account. Backups go to " + res.Primary + ".")
+	}
+}
+
+// pullCheck tries keys from the account before they are saved here. A
+// variable so tests need no storage on the network.
+var pullCheck = reachable
+
 // localKeys is what this computer would save to the account.
 func (t *trayBackend) localKeys() account.StoredKeys { return localStoredKeys(t.d.app) }
 
@@ -123,7 +155,7 @@ func (t *trayBackend) syncKeys(ctx context.Context) (keysSyncOut, error) {
 	}
 
 	if remote != nil && remote.Primary != nil && local.Primary == nil {
-		if err := reachable(ctx, *remote.Primary); err != nil {
+		if err := pullCheck(ctx, *remote.Primary); err != nil {
 			out.Err = "Your account has keys saved, but " + err.Error()
 		} else if err := a.saveCreds(*remote.Primary); err != nil {
 			return out, err
@@ -140,7 +172,7 @@ func (t *trayBackend) syncKeys(ctx context.Context) (keysSyncOut, error) {
 	}
 	if remote != nil && remote.Second != nil && local.Second == nil && local.Primary != nil &&
 		!samePlace(*local.Primary, *remote.Second) {
-		if reachable(ctx, *remote.Second) == nil {
+		if pullCheck(ctx, *remote.Second) == nil {
 			if err := a.mirror.Save(*remote.Second); err == nil {
 				_ = setMirrorAuto(true)
 				out.Pulled = true

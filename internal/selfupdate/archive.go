@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net/http"
 	"path"
 	"strings"
 	"time"
@@ -30,7 +29,7 @@ func DownloadArchive(ctx context.Context, rel *Release, platform string, progres
 		// The installer never installs something it cannot check.
 		return nil, "", fmt.Errorf("release %s publishes no checksums, so it cannot be verified", rel.Version)
 	}
-	sums, err := get(ctx, rel.Checksums, 1<<20)
+	sums, err := rel.download(ctx, rel.Checksums, 1<<20, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch checksums: %w", err)
 	}
@@ -39,7 +38,7 @@ func DownloadArchive(ctx context.Context, rel *Release, platform string, progres
 	if err != nil {
 		return nil, "", err
 	}
-	archive, err := getWithProgress(ctx, url, maxArchive, progress)
+	archive, err := rel.download(ctx, url, maxArchive, progress)
 	if err != nil {
 		return nil, "", err
 	}
@@ -95,28 +94,4 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		p.fn(p.done, p.total)
 	}
 	return n, err
-}
-
-func getWithProgress(ctx context.Context, url string, limit int64, progress func(done, total int64)) ([]byte, error) {
-	if progress == nil {
-		return get(ctx, url, limit)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download %s: %s", url, resp.Status)
-	}
-	total := resp.ContentLength
-	if total < 0 {
-		total = 0
-	}
-	pr := &progressReader{r: io.LimitReader(resp.Body, limit), total: total, fn: progress}
-	return io.ReadAll(pr)
 }
