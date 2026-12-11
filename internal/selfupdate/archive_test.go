@@ -63,3 +63,82 @@ func TestDownloadArchiveRefusesAReleaseWithoutChecksums(t *testing.T) {
 		t.Fatal("installed something it could not check")
 	}
 }
+
+// releaseFromSite lists a release on a fake site and serves its files from the
+// site and, when gh is not nil, from a fake GitHub too. It returns the release
+// Latest found and how many file downloads each answered.
+func releaseFromSite(t *testing.T, archive []byte, ghUp bool) (rel *Release, siteHits, ghHits *int) {
+	t.Helper()
+	sum := sha256.Sum256(archive)
+	files := func(hits *int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/checksums.txt"):
+				*hits++
+				fmt.Fprintf(w, "%s  r2backup_9.9.9_windows_amd64.zip\n", hex.EncodeToString(sum[:]))
+			case strings.HasSuffix(r.URL.Path, "/r2backup_9.9.9_windows_amd64.zip"):
+				*hits++
+				_, _ = w.Write(archive)
+			default:
+				http.NotFound(w, r)
+			}
+		}
+	}
+	siteHits, ghHits = new(int), new(int)
+	var site *httptest.Server
+	siteFiles := files(siteHits)
+	site = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/release/latest.json" {
+			fmt.Fprintf(w, listingJSON, site.URL)
+			return
+		}
+		siteFiles(w, r)
+	}))
+	t.Cleanup(site.Close)
+	ghFiles := files(ghHits)
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ghUp || !strings.HasPrefix(r.URL.Path, "/someone/repo/releases/download/v9.9.9/") {
+			http.Error(w, "blocked", http.StatusForbidden)
+			return
+		}
+		ghFiles(w, r)
+	}))
+	t.Cleanup(gh.Close)
+
+	restore, restoreSite, restoreDL := githubAPI, siteAPI, githubDownload
+	githubAPI, siteAPI, githubDownload = gh.URL, site.URL, gh.URL
+	t.Cleanup(func() { githubAPI, siteAPI, githubDownload = restore, restoreSite, restoreDL })
+
+	rel, err := Latest(context.Background(), "someone/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rel, siteHits, ghHits
+}
+
+// The site's downloads are slow from some places, so a release listed there
+// is downloaded from GitHub when GitHub answers.
+func TestDownloadPrefersGitHubForAReleaseListedOnTheSite(t *testing.T) {
+	archive := zipped(t, "r2b.exe", []byte("new"))
+	rel, siteHits, ghHits := releaseFromSite(t, archive, true)
+	data, _, err := DownloadArchive(context.Background(), rel, "windows_amd64", nil)
+	if err != nil || len(data) != len(archive) {
+		t.Fatalf("DownloadArchive: %d bytes, %v", len(data), err)
+	}
+	if *ghHits != 2 || *siteHits != 0 {
+		t.Fatalf("downloads: GitHub %d, site %d; want 2, 0", *ghHits, *siteHits)
+	}
+}
+
+// A network that blocks GitHub still installs and updates, from the site.
+func TestDownloadFallsBackToTheSiteWhenGitHubIsBlocked(t *testing.T) {
+	archive := zipped(t, "r2b.exe", []byte("new"))
+	rel, siteHits, ghHits := releaseFromSite(t, archive, false)
+	data, _, err := DownloadArchive(context.Background(), rel, "windows_amd64", nil)
+	if err != nil || len(data) != len(archive) {
+		t.Fatalf("DownloadArchive: %d bytes, %v", len(data), err)
+	}
+	if *siteHits != 2 || *ghHits != 0 {
+		t.Fatalf("downloads: site %d, GitHub %d; want 2, 0", *siteHits, *ghHits)
+	}
+}

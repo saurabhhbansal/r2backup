@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path"
 	"runtime"
@@ -32,13 +33,13 @@ func Fetch(ctx context.Context, rel *Release) (io.Reader, error) {
 	if !ok {
 		return nil, fmt.Errorf("release %s has no build for %s", rel.Version, Platform())
 	}
-	archive, err := get(ctx, url, maxArchive)
+	archive, err := rel.download(ctx, url, maxArchive, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	if rel.Checksums != "" {
-		sums, err := get(ctx, rel.Checksums, 1<<20)
+		sums, err := rel.download(ctx, rel.Checksums, 1<<20, nil)
 		if err != nil {
 			return nil, fmt.Errorf("fetch checksums: %w", err)
 		}
@@ -144,12 +145,40 @@ func extract(archive []byte, url string) ([]byte, error) {
 	}
 }
 
-func get(ctx context.Context, url string, limit int64) ([]byte, error) {
+// download fetches url, from GitHub first when rel knows the same file there
+// (see Release.GitHub). GitHub is given a short time to connect and answer,
+// so a network that blocks it falls through to url in seconds, not minutes.
+// Either copy is checked against the published checksums by the caller.
+func (rel *Release) download(ctx context.Context, url string, limit int64, progress func(done, total int64)) ([]byte, error) {
+	if gh, ok := rel.GitHub[url]; ok {
+		b, err := get(ctx, githubClient, gh, limit, progress)
+		if err == nil || ctx.Err() != nil {
+			return b, err
+		}
+	}
+	return get(ctx, &http.Client{Timeout: 10 * time.Minute}, url, limit, progress)
+}
+
+// githubClient gives up on a GitHub that does not answer quickly: blocked,
+// it either refuses or hangs, and either way the site is the way round.
+var githubClient = &http.Client{
+	Timeout: 10 * time.Minute,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:     true,
+	},
+}
+
+// get downloads url with client, reporting progress when progress is not nil.
+func get(ctx context.Context, client *http.Client, url string, limit int64, progress func(done, total int64)) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", url, err)
 	}
@@ -157,5 +186,17 @@ func get(ctx context.Context, url string, limit int64) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download %s: %s", url, resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, limit))
+	var r io.Reader = io.LimitReader(resp.Body, limit)
+	if progress != nil {
+		total := resp.ContentLength
+		if total < 0 {
+			total = 0
+		}
+		r = &progressReader{r: r, total: total, fn: progress}
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", url, err)
+	}
+	return b, nil
 }
