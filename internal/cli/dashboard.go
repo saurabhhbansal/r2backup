@@ -13,6 +13,7 @@ import (
 	"github.com/saurabhhbansal/r2backup/internal/backup"
 	"github.com/saurabhhbansal/r2backup/internal/config"
 	"github.com/saurabhhbansal/r2backup/internal/creds"
+	"github.com/saurabhhbansal/r2backup/internal/index"
 	"github.com/saurabhhbansal/r2backup/internal/progress"
 	"github.com/saurabhhbansal/r2backup/internal/runstate"
 	"github.com/saurabhhbansal/r2backup/internal/schedule"
@@ -224,6 +225,35 @@ func (d *dashboard) Load(ctx context.Context) ([]ui.SetView, ui.Overview, error)
 	}
 	defer release()
 
+	views := d.setViews(idx)
+	ov, err := d.overview(views)
+	if err != nil {
+		return views, ov, err
+	}
+	// What the bucket is already holding of uploads that were cut off. Read
+	// from the index, so it costs nothing and survives the program being
+	// closed and reopened -- which is the point.
+	if done, total, files, err := idx.PendingBytes(); err == nil && files > 0 {
+		ov.PendingDone, ov.PendingTotal, ov.PendingFiles = done, total, files
+	}
+	return views, ov, nil
+}
+
+// LoadWithoutIndex is Load for when another r2b process -- a backup, most
+// often -- holds the index: everything Load says except how many files each
+// folder holds and what cut-off uploads left behind, which only the index
+// knows. The folders, the run history, the keys and the schedule are all
+// outside it.
+func (d *dashboard) LoadWithoutIndex() ([]ui.SetView, ui.Overview, error) {
+	views := d.setViews(nil)
+	ov, err := d.overview(views)
+	return views, ov, err
+}
+
+// setViews is each folder as the run history and the folder list have it,
+// with the number of files it holds when idx is not nil.
+func (d *dashboard) setViews(idx *index.DB) []ui.SetView {
+	a := d.app
 	histPath, _ := historyPath()
 	hist, _ := runstate.ReadHistory(histPath)
 
@@ -235,8 +265,10 @@ func (d *dashboard) Load(ctx context.Context) ([]ui.SetView, ui.Overview, error)
 			Excludes: s.Excludes, Retention: s.RetentionDays,
 			State: "ok",
 		}
-		if n, err := idx.Count(s.Name); err == nil {
-			v.Objects = n
+		if idx != nil {
+			if n, err := idx.Count(s.Name); err == nil {
+				v.Objects = n
+			}
 		}
 		if last, ok := hist.Last(s.Name); ok {
 			v.HasRun, v.LastRun = true, last.FinishedAt
@@ -269,7 +301,13 @@ func (d *dashboard) Load(ctx context.Context) ([]ui.SetView, ui.Overview, error)
 		}
 		views = append(views, v)
 	}
+	return views
+}
 
+// overview is everything about this computer the panel and the dashboard show
+// that the index does not hold.
+func (d *dashboard) overview(views []ui.SetView) (ui.Overview, error) {
+	a := d.app
 	ov := ui.Overview{Machine: machineName(), Version: Version}
 	// Read from the stored credentials rather than by connecting: Load runs
 	// once a second, and this must stay free.
@@ -290,7 +328,7 @@ func (d *dashboard) Load(ctx context.Context) ([]ui.SetView, ui.Overview, error)
 		// caller of Load would have to know to check for that too.
 		ov.Configured = c.Valid() == nil
 	} else if !errors.Is(err, creds.ErrNotFound) {
-		return views, ov, err
+		return ov, err
 	}
 	if st, err := d.currentSchedule(); err == nil {
 		// A clean call means a scheduler exists on this platform, whether or
@@ -314,14 +352,7 @@ func (d *dashboard) Load(ctx context.Context) ([]ui.SetView, ui.Overview, error)
 		ov.SchedulerAvailable = true
 	}
 	applyLiveRun(&ov, time.Now())
-	ov = ui.WithoutGoneInterrupted(views, ov)
-	// What the bucket is already holding of uploads that were cut off. Read
-	// from the index, so it costs nothing and survives the program being
-	// closed and reopened -- which is the point.
-	if done, total, files, err := idx.PendingBytes(); err == nil && files > 0 {
-		ov.PendingDone, ov.PendingTotal, ov.PendingFiles = done, total, files
-	}
-	return views, ov, nil
+	return ui.WithoutGoneInterrupted(views, ov), nil
 }
 
 // applyLiveRun fills in a run happening in another process -- the

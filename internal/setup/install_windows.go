@@ -196,6 +196,12 @@ func Uninstall(ctx context.Context, removeData bool, progress Progress) error {
 		_ = hidden(sctx, exe, "schedule", "--remove", "--yes").Run()
 		cancel()
 	}
+	// A backup still running holds the index open, and Windows will not
+	// delete an open file. Removing the settings then stopped halfway: the
+	// keys, the folder list and the sign-in were gone while the program,
+	// its index and its sign-in at login stayed -- an install that could
+	// neither be used nor removed again from Installed apps.
+	stopRunning(dir, 10*time.Second)
 
 	progress("Removing shortcuts", 0.5)
 	_ = setStartAtLogin(false, "")
@@ -204,11 +210,6 @@ func Uninstall(ctx context.Context, removeData bool, progress Progress) error {
 	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
 
 	progress("Removing files", 0.7)
-	if removeData {
-		if err := os.RemoveAll(dataDir()); err != nil {
-			return fmt.Errorf("remove settings: %w", err)
-		}
-	}
 	entries, _ := os.ReadDir(dir)
 	self, _ := os.Executable()
 	for _, e := range entries {
@@ -218,8 +219,88 @@ func Uninstall(ctx context.Context, removeData bool, progress Progress) error {
 		}
 		_ = os.RemoveAll(p)
 	}
+	// Last, and never stopping the rest: what could not be removed is said,
+	// with where it is, after everything else is done.
+	if removeData {
+		if err := removeAllRetrying(dataDir(), 5*time.Second); err != nil {
+			return fmt.Errorf("r2backup is removed, but some of its settings could not be deleted. Delete the folder %s by hand: %w", dataDir(), err)
+		}
+	}
 	progress("Removed", 1)
 	return nil
+}
+
+// removeAllRetrying is os.RemoveAll, tried again for a moment: a process that
+// has just been stopped can take a little while to let go of its files.
+func removeAllRetrying(path string, wait time.Duration) error {
+	err := os.RemoveAll(path)
+	for end := time.Now().Add(wait); err != nil && time.Now().Before(end); {
+		time.Sleep(250 * time.Millisecond)
+		err = os.RemoveAll(path)
+	}
+	return err
+}
+
+// stopRunning ends every program running from dir other than this one -- a
+// backup, a restore, the terminal dashboard -- and waits up to wait for them
+// to be gone. Nothing they were doing is lost: a backup cut off carries on
+// where it stopped next time, and this is removing r2backup anyway.
+func stopRunning(dir string, wait time.Duration) {
+	self := uint32(os.Getpid())
+	var handles []windows.Handle
+	for _, pid := range processesIn(dir) {
+		if pid == self {
+			continue
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+		if err != nil {
+			continue
+		}
+		if windows.TerminateProcess(h, 1) == nil {
+			handles = append(handles, h)
+		} else {
+			_ = windows.CloseHandle(h)
+		}
+	}
+	end := time.Now().Add(wait)
+	for _, h := range handles {
+		ms := uint32(max(time.Until(end), 0) / time.Millisecond)
+		_, _ = windows.WaitForSingleObject(h, ms)
+		_ = windows.CloseHandle(h)
+	}
+}
+
+// processesIn lists the processes whose program file is in dir.
+func processesIn(dir string) []uint32 {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+	var out []uint32
+	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		if exe := processPath(e.ProcessID); exe != "" && strings.EqualFold(filepath.Dir(exe), filepath.Clean(dir)) {
+			out = append(out, e.ProcessID)
+		}
+	}
+	return out
+}
+
+// processPath is the full path of a process's program, or "" when it cannot
+// be read (another user's process, or one already gone).
+func processPath(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
 }
 
 // RemoveInstallDirOnExit deletes what is left of the install folder --
