@@ -129,12 +129,20 @@ func (t *trayBackend) State(ctx context.Context) (tray.State, error) {
 		return t.summarize(withCurrentSets(views, t.d.app.sets.List()), ov, now), nil
 	}
 	fresh, freshOV, err := t.d.Load(ctx)
-	if err != nil {
-		if errors.Is(err, index.ErrLocked) && cached {
+	if errors.Is(err, index.ErrLocked) {
+		if cached {
 			applyLiveRun(&ov, time.Now())
-			return t.summarize(views, ov, now), nil
+			return t.summarize(withCurrentSets(views, t.d.app.sets.List()), ov, now), nil
 		}
-		return tray.State{}, err
+		// Opened while a backup holds the index, with nothing loaded yet:
+		// all but the file counts lives outside the index. Without this
+		// the panel had no state at all, which reads as signed out, so it
+		// sent someone back to the sign-in screen for as long as the
+		// backup ran -- even straight after they had signed in.
+		fresh, freshOV, err = t.d.LoadWithoutIndex()
+	}
+	if err != nil {
+		return t.withoutState(err, now), err
 	}
 	views, ov = fresh, freshOV
 	t.mu.Lock()
@@ -184,12 +192,7 @@ func (t *trayBackend) summarize(views []ui.SetView, ov ui.Overview, now time.Tim
 		}
 	}
 	st := tray.Summarize(views, ov, runs, now)
-	st.Email, st.SignedIn = signedInHere(now)
-	st.Mode = accountMode()
-	if st.SignedIn {
-		_, err := account.LoadSealKey()
-		st.NeedsPIN = errors.Is(err, account.ErrPINRequired)
-	}
+	withAccount(&st, now)
 	if mc, err := t.d.app.mirror.Load(); err == nil {
 		st.Second = destLabel(mc)
 	}
@@ -201,6 +204,29 @@ func (t *trayBackend) summarize(views []ui.SetView, ov ui.Overview, now time.Tim
 	st.Update = t.update
 	t.mu.Unlock()
 	t.maybeCheckUpdate(now)
+	return st
+}
+
+// withAccount fills in who is signed in here, from the saved session alone.
+func withAccount(st *tray.State, now time.Time) {
+	st.Email, st.SignedIn = signedInHere(now)
+	st.Mode = accountMode()
+	if st.SignedIn {
+		_, err := account.LoadSealKey()
+		st.NeedsPIN = errors.Is(err, account.ErrPINRequired)
+	}
+}
+
+// withoutState is what the panel gets when the state could not be read: the
+// problem, and still who is signed in. A state with nothing in it says
+// "signed out", and the panel would answer that with the sign-in screen.
+func (t *trayBackend) withoutState(err error, now time.Time) tray.State {
+	var st tray.State
+	withAccount(&st, now)
+	st.Status = tray.Status{Kind: tray.KindAttention, Title: "Could not read r2backup's state", Detail: tray.Plain(err.Error())}
+	t.mu.Lock()
+	st.Update = t.update
+	t.mu.Unlock()
 	return st
 }
 
